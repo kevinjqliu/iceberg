@@ -1,0 +1,6 @@
+> Task :iceberg-flink:iceberg-flink-2.3:spotlessJava
+> Task :iceberg-flink:iceberg-flink-2.3:spotlessJavaCheck
+> Task :iceberg-flink:iceberg-flink-2.3:spotlessCheck
+> Task :iceberg-flink:iceberg-flink-2.3:checkstyleMain
+> Task :iceberg-flink:iceberg-flink-2.3:checkstyleTest
+BUILD SUCCESSFUL in 30m 11s
