@@ -56,9 +56,11 @@ class StaticDataTask implements DataTask {
       InputFile metadata, Schema tableSchema, Schema projectedSchema, StructLike[] rows) {
     this.tableSchema = tableSchema;
     this.projectedSchema = projectedSchema;
+    // rows are served from memory: the file only identifies the task and is never opened
     this.metadataFile =
         DataFiles.builder(PartitionSpec.unpartitioned())
-            .withInputFile(metadata)
+            .withPath(metadata.location())
+            .withFileSizeInBytes(0L)
             .withRecordCount(rows.length)
             .withFormat(FileFormat.METADATA)
             .build();
