@@ -20,9 +20,11 @@ package org.apache.iceberg.flink.sink;
 
 import static org.apache.iceberg.flink.TestFixtures.DATABASE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
@@ -37,9 +39,11 @@ import org.apache.flink.table.legacy.api.TableSchema;
 import org.apache.flink.types.Row;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.flink.FlinkSchemaUtil;
@@ -50,12 +54,14 @@ import org.apache.iceberg.flink.TableLoader;
 import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.flink.sink.IcebergSink.Builder;
 import org.apache.iceberg.flink.util.FlinkCompatibilityUtil;
+import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.Parameter;
 import org.junit.jupiter.params.ParameterizedClass;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -131,6 +137,23 @@ public class TestIcebergSink extends TestFlinkIcebergSinkBase {
             .setMaxParallelism(parallelism);
 
     tableLoader = CATALOG_EXTENSION.tableLoader();
+  }
+
+  @Test
+  void buildDoesNotReloadTable(@TempDir File tableDir) {
+    Table hadoopTable = new HadoopTables().create(SimpleDataUtil.SCHEMA, tableDir.toString());
+    TableMetadata current = ((HasTableOperations) hadoopTable).operations().current();
+    hadoopTable.io().deleteFile(current.metadataFileLocation());
+
+    DataStream<RowData> dataStream =
+        env.addSource(createBoundedSource(createRows("")), ROW_TYPE_INFO)
+            .map(CONVERTER::toInternal, FlinkCompatibilityUtil.toTypeInfo(SimpleDataUtil.ROW_TYPE));
+    Builder builder =
+        IcebergSink.forRowData(dataStream)
+            .table(hadoopTable)
+            .tableLoader(TableLoader.fromHadoopTable(tableDir.toString()));
+
+    assertThatCode(builder::build).doesNotThrowAnyException();
   }
 
   @Test

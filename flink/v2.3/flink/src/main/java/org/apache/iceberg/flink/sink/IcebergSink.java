@@ -935,7 +935,8 @@ public class IcebergSink
     return uidSuffix;
   }
 
-  private static SerializableTable checkAndGetTable(TableLoader tableLoader, Table table) {
+  private static SerializableTable checkAndGetTable(
+      TableLoader tableLoader, SerializableTable table) {
     if (table == null) {
       if (!tableLoader.isOpen()) {
         tableLoader.open();
@@ -949,7 +950,7 @@ public class IcebergSink
       }
     }
 
-    return (SerializableTable) SerializableTable.copyOf(table);
+    return table;
   }
 
   /**
