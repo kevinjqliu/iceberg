@@ -1,0 +1,20 @@
+table_method	engine_frame	suites	test_classes	events
+SerializableTable.currentSnapshot	MetadataTableUtils.createMetadataTableInstance	flink-1.20,flink-2.3,java,spark-3.5,spark-4.2	1	108
+SerializableTable.currentSnapshot	(called from test code)	flink-1.20,flink-2.3,java,spark-3.5,spark-4.2	2	57
+-	MetadataTableUtils.createMetadataTableInstance	java,spark-3.5,spark-4.2,spark-ext-4.2	3	188
+-	RewriteTablePathSparkAction.lambda$rewriteVersionFiles$5	spark-3.5,spark-4.2,spark-ext-4.2	3	1088
+-	RewriteTablePathSparkAction.rebuildMetadata	spark-3.5,spark-4.2,spark-ext-4.2	2	234
+SerializableTable.snapshot	DataFileRewritePlanner.processElement	flink-1.20,flink-2.3	4	108
+SerializableTable.snapshot	DataFileRewriteRunner.processElement	flink-1.20,flink-2.3	3	108
+SerializableTable.newScan	RemoveDanglingDeletesSparkAction.lambda$findDanglingDeletes$2c6bc39b$1	spark-3.5,spark-4.2	1	32
+SerializableTable.specs	RemoveDanglingDeletesSparkAction.lambda$findDanglingDeletes$b898f4a1$1	spark-3.5,spark-4.2	1	5
+-	(called from test code)	spark-3.5,spark-4.2	1	4
+SerializableTable.<init>	IcebergSink.checkAndGetTable	flink-1.20	6	1002
+SerializableTable.newScan	MetadataTableUtils.createMetadataTableInstance	java	1	22
+SerializableTable.schemas	BaseReader$SparkDeleteFilter$FieldLookup.historicSchemas	spark-4.2	1	4
+-	HistoryTable.task	java	1	2
+-	MetadataLogEntriesTable.task	java	1	2
+-	SnapshotsTable.task	java	1	2
+-	RefsTable.task	java	1	2
+SerializableTable.newBatchScan	MetadataTableUtils.createMetadataTableInstance	java	1	2
+SerializableTable.newScan	(called from test code)	java	1	1
