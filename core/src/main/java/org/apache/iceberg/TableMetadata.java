@@ -410,7 +410,7 @@ public class TableMetadata implements Serializable {
   }
 
   public String metadataFileLocation() {
-    return metadataFileLocation;
+    return org.apache.iceberg.util.MetadataJsonProbe.location(metadataFileLocation);
   }
 
   public String uuid() {
@@ -572,6 +572,7 @@ public class TableMetadata implements Serializable {
   }
 
   public List<MetadataLogEntry> previousFiles() {
+    org.apache.iceberg.util.MetadataJsonProbe.metadataLog();
     return previousFiles;
   }
 

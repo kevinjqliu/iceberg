@@ -19,11 +19,11 @@
 #
 """Summarizes the metadata.json probe runs.
 
-usage: ci_summarize.py <artifacts dir> <output dir>
+usage: ci_summarize.py <artifacts dir> <output dir> [<repo root>]
 
 The artifacts dir holds one directory per job, named mj-<mode>-<suite>, with probe/*.tsv and
 xml/<module>/*.xml inside. Failures of the record mode are the baseline: a test only counts
-against the fail or null mode when it did not also fail there.
+against another mode when it did not also fail there.
 """
 
 import collections
@@ -33,18 +33,60 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
-MODES = ["record", "fail", "null"]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import static_sites  # noqa: E402
+
+MODES = ["record", "fail", "null", "nullall"]
+BREAKING = ["fail", "null", "nullall"]
+# frames between the probe and the code that asked for the file or its location
 PLUMBING = (
     "HadoopFileIO.",
     "InMemoryFileIO.",
     "ResolvingFileIO.",
     "EncryptingFileIO.",
+    "Files.localInput",
+    "TestTables$LocalFileIO.",
     "TableMetadataParser.read",
+    "TableMetadataParser.write",
+    "TableMetadataParser.overwrite",
+    "TableMetadataParser.internalWrite",
+    "TableMetadataParser.toJson",
+    "TableMetadata.metadataFileLocation",
+    "TableMetadata.previousFiles",
+    "TableUtil.metadataFileLocation",
+    "SerializableTable.metadataFileLocation",
     "Tasks$",
     "Tasks.",
     "HadoopInputFile.",
     "MetadataJsonProbe",
 )
+# frames of the generic table API, skipped when looking for who triggered a reload
+TABLE_API = (
+    "StaticTableOperations.",
+    "BaseTable.",
+    "BaseTable$",
+    "SerializableTable.",
+    "SerializableTable$",
+    "BaseMetadataTable.",
+    "Table.",
+    "HasTableOperations.",
+)
+NEEDS = {
+    "read": "bytes",
+    "newInputFile": "stat",
+    "location": "string",
+    "log": "log",
+    "write": "writes",
+    "delete": "deletes",
+}
+VERSION_DIRS = {
+    "spark-3.5": "spark/v3.5/",
+    "spark-ext-3.5": "spark/v3.5/",
+    "spark-4.2": "spark/v4.2/",
+    "spark-ext-4.2": "spark/v4.2/",
+    "flink-1.20": "flink/v1.20/",
+    "flink-2.3": "flink/v2.3/",
+}
 FRAME = re.compile(r"^\s*at (?:[\w.]+//)?(org\.apache\.iceberg\.[\w.$]+)\.([\w$<>]+)\(")
 
 
@@ -56,8 +98,13 @@ def is_test_class(simple_name):
         or outer.endswith("Tests")
         or outer.endswith("TestHelpers")
         or outer.endswith("Assertions")
-        or outer in ("TestTables", "ValidationHelpers", "SparkTestHelperBase")
+        or outer.endswith("Extension")
+        or outer in ("SimpleDataUtil", "ValidationHelpers", "SparkTestHelperBase", "HadoopTableTestBase")
     )
+
+
+def strip_line(frame):
+    return re.sub(r":-?\d+$", "", frame)
 
 
 def cause_frame(trace):
@@ -70,27 +117,28 @@ def cause_frame(trace):
             if match:
                 simple = match.group(1).rsplit(".", 1)[-1]
                 name = simple + "." + match.group(2)
-                helper = name.startswith(PLUMBING) or simple.startswith(("DataFiles$", "StaticDataTask"))
+                helper = (
+                    name.startswith(PLUMBING)
+                    or simple.startswith(("DataFiles$", "StaticDataTask", "Preconditions", "ValidationException"))
+                    or ".exceptions." in match.group(1)
+                )
                 if not is_test_class(simple) and not helper:
                     return name
     return "(no production frame)"
 
 
-def catalog_of(text):
-    match = re.search(r"catalogName\s*=\s*(\w+)", text)
-    if match:
-        return match.group(1)
-    match = re.search(r"\b(testrest|testhive|testhadoop|spark_catalog)\b", text)
-    return match.group(1) if match else "?"
-
-
 def load_job(job_dir):
-    tests = {}
+    """All test cases of a job. Parameter rows that share a name are counted separately."""
+    cases = []
     for path in glob.glob(os.path.join(job_dir, "xml", "*", "*.xml")):
         module = os.path.basename(os.path.dirname(path))
         try:
             root = ET.parse(path).getroot()
         except ET.ParseError:
+            continue
+
+        # a suite report repeats the cases of the classes it runs
+        if (root.get("name") or "").endswith("Suite"):
             continue
 
         for case in root.iter("testcase"):
@@ -102,42 +150,42 @@ def load_job(job_dir):
             if failure is not None:
                 trace = failure.text or ""
                 message = (failure.get("message") or trace[:300]).replace("\n", " ").replace("\t", " ")
-                tests[key] = {
-                    "status": "failed",
-                    "message": message[:300],
-                    "probe": "[mj-probe]" in trace or "[mj-probe]" in message,
-                    "cause": cause_frame(trace),
-                    "catalog": catalog_of(key[2] + " " + key[1] + " " + trace[:2000]),
-                }
-            elif key not in tests:
-                tests[key] = {"status": "skipped" if case.find("skipped") is not None else "passed"}
+                cases.append(
+                    {
+                        "key": key,
+                        "status": "failed",
+                        "message": message[:300],
+                        "probe": "[mj-probe]" in trace or "[mj-probe]" in message,
+                        "cause": cause_frame(trace),
+                        "rest": "org.apache.iceberg.rest." in trace,
+                    }
+                )
+            else:
+                skipped = case.find("skipped") is not None
+                cases.append({"key": key, "status": "skipped" if skipped else "passed"})
 
-    return tests
+    return cases
 
 
 def load_probe(job_dir):
-    sites = collections.Counter()
-    site_tests = collections.defaultdict(set)
+    events = []
     for path in glob.glob(os.path.join(job_dir, "probe", "*.tsv")):
         with open(path, encoding="utf-8", errors="replace") as lines:
             for line in lines:
                 parts = line.rstrip("\n").split("\t")
-                if len(parts) < 6:
-                    continue
+                if len(parts) >= 6:
+                    frames = [frame for frame in parts[5].split(" < ") if frame]
+                    events.append((parts[1], parts[2], frames))
 
-                op, test, signature = parts[1], parts[2], parts[5]
-                frames = [frame for frame in signature.split(" < ") if frame]
-                callers = [frame for frame in frames if not frame.startswith(PLUMBING)]
-                first = re.sub(r":-?\d+$", "", callers[0]) if callers else "(pool thread)"
-                kind = "test code" if is_test_class(first.split(".")[0]) else "production"
-                key = (kind, op, first)
-                sites[key] += 1
-                site_tests[key].add(test.split(".")[0])
-
-    return sites, site_tests
+    return events
 
 
-def main(artifacts, out):
+def first_caller(frames):
+    callers = [frame for frame in frames if not frame.startswith(PLUMBING)]
+    return callers[0] if callers else None
+
+
+def main(artifacts, out, repo=None):
     jobs = {}
     for job_dir in sorted(glob.glob(os.path.join(artifacts, "mj-*"))):
         mode, _, suite = os.path.basename(job_dir)[3:].partition("-")
@@ -145,38 +193,44 @@ def main(artifacts, out):
 
     suites = sorted({suite for _, suite in jobs})
     summary = ["# metadata.json probe results", ""]
-    summary.append("Baseline = the record mode (behavior unchanged). A failure is *new* when the same test")
-    summary.append("did not fail in the record mode of the same suite.")
-    summary.append("")
-    summary.append("| suite | mode | tests | failed | skipped | new failures | new, REST rows | new, probe in trace |")
-    summary.append("|---|---|---|---|---|---|---|---|")
+    summary += [
+        "Modes: **record** changes nothing and logs every use (it is also the baseline), **fail** makes",
+        "metadata.json look missing to code outside of catalog implementations, **null** makes the REST",
+        "client drop `metadata-location`, **nullall** makes the metadata file location null for code",
+        "outside of catalog implementations, for every catalog.",
+        "",
+        "## Tests",
+        "",
+        "| suite | mode | tests | failed | skipped | new failures | new, probe in trace |",
+        "|---|---|---|---|---|---|---|",
+    ]
 
     failure_rows = []
-    causes = {mode: collections.Counter() for mode in MODES}
+    causes = {mode: collections.Counter() for mode in BREAKING}
+    cause_suites = collections.defaultdict(set)
     cause_examples = {}
-    classes = {mode: collections.Counter() for mode in MODES}
+    classes = {mode: collections.Counter() for mode in BREAKING}
     for suite in suites:
-        baseline = {
-            key for key, test in jobs.get(("record", suite), ({}, None))[0].items() if test["status"] == "failed"
-        }
+        record_cases = jobs.get(("record", suite), ([], []))[0]
+        baseline = {case["key"] for case in record_cases if case["status"] == "failed"}
         for mode in MODES:
             if (mode, suite) not in jobs:
-                summary.append(f"| {suite} | {mode} | no results | | | | | |")
                 continue
 
-            tests = jobs[(mode, suite)][0]
-            failed = {key: test for key, test in tests.items() if test["status"] == "failed"}
-            skipped = sum(1 for test in tests.values() if test["status"] == "skipped")
-            new = {key: test for key, test in failed.items() if mode == "record" or key not in baseline}
-            rest = sum(1 for test in new.values() if "rest" in test["catalog"].lower())
-            probe = sum(1 for test in new.values() if test["probe"])
-            new_count = "-" if mode == "record" else str(len(new))
+            cases = jobs[(mode, suite)][0]
+            failed = [case for case in cases if case["status"] == "failed"]
+            skipped = sum(1 for case in cases if case["status"] == "skipped")
+            new = [case for case in failed if mode != "record" and case["key"] not in baseline]
+            probe = sum(1 for case in new if case["probe"])
+            dash = mode == "record"
             summary.append(
-                f"| {suite} | {mode} | {len(tests)} | {len(failed)} | {skipped} | {new_count} "
-                f"| {'-' if mode == 'record' else rest} | {'-' if mode == 'record' else probe} |"
+                f"| {suite} | {mode} | {len(cases)} | {len(failed)} | {skipped} "
+                f"| {'-' if dash else len(new)} | {'-' if dash else probe} |"
             )
-            for key, test in sorted(failed.items()):
+            for case in failed:
+                key = case["key"]
                 is_new = mode != "record" and key not in baseline
+                simple_class = key[1].rsplit(".", 1)[-1]
                 failure_rows.append(
                     "\t".join(
                         [
@@ -186,58 +240,196 @@ def main(artifacts, out):
                             key[1],
                             key[2].replace("\t", " "),
                             "new" if is_new else "baseline",
-                            test["catalog"],
-                            "probe" if test["probe"] else "",
-                            test["cause"],
-                            test["message"],
+                            "rest-in-trace" if case["rest"] else "",
+                            "probe" if case["probe"] else "",
+                            case["cause"],
+                            case["message"],
                         ]
                     )
                 )
                 if is_new:
-                    causes[mode][(suite, test["cause"])] += 1
-                    cause_examples.setdefault((mode, suite, test["cause"]), key[1].rsplit(".", 1)[-1] + "." + key[2][:60])
-                    classes[mode][(suite, key[1].rsplit(".", 1)[-1])] += 1
+                    causes[mode][case["cause"]] += 1
+                    cause_suites[(mode, case["cause"])].add(suite)
+                    cause_examples.setdefault((mode, case["cause"]), simple_class + "." + key[2][:60])
+                    classes[mode][(suite, simple_class)] += 1
 
-    for mode in ("fail", "null"):
-        summary += ["", f"## New failures in {mode} mode, by root-cause frame (top 40)", ""]
-        summary += ["| count | suite | frame | example |", "|---|---|---|---|"]
-        for (suite, cause), count in causes[mode].most_common(40):
-            example = cause_examples[(mode, suite, cause)].replace("|", "/")
-            summary.append(f"| {count} | {suite} | `{cause}` | {example} |")
+    # ---- call sites: who uses the file, its location or the metadata log
+    sites = collections.defaultdict(lambda: {"needs": set(), "suites": set(), "tests": set(), "events": 0})
+    test_sites = collections.Counter()
+    reloads = collections.defaultdict(lambda: {"suites": set(), "tests": set(), "events": 0})
+    exemptions = collections.defaultdict(lambda: {"suites": set(), "count": 0})
+    dynamic_lines = collections.defaultdict(set)
+    reload_classes = collections.defaultdict(set)
+    for (mode, suite), (_, events) in jobs.items():
+        for op, test, frames in events:
+            if op.startswith("exempt-"):
+                inner = first_caller(frames)
+                key = (op[7:], test, strip_line(inner) if inner else "(direct)")
+                exemptions[key]["suites"].add(suite)
+                exemptions[key]["count"] += 1
+                continue
 
-        summary += ["", f"## New failures in {mode} mode, by test class (top 40)", ""]
+            reload = any(frame.startswith("StaticTableOperations.current") for frame in frames)
+            for frame in frames:
+                match = re.match(r"^([\w]+)(?:\$[\w$]+)?\.[\w$<>]+:(-?\d+)$", frame)
+                if match:
+                    dynamic_lines[(match.group(1), int(match.group(2)))].add(suite)
+                    if reload:
+                        reload_classes[match.group(1)].add(suite)
+
+            if mode != "record":
+                continue
+
+            caller = first_caller(frames)
+            if caller is None:
+                if op != "delete":
+                    test_sites[("(no caller frame)", op)] += 1
+                continue
+
+            name = strip_line(caller)
+            if is_test_class(name.split(".")[0]):
+                test_sites[(name.split(".")[0].split("$")[0], op)] += 1
+                continue
+
+            site = sites[name]
+            site["needs"].add(NEEDS.get(op, op))
+            site["suites"].add(suite)
+            site["tests"].add(test.split(".")[0])
+            site["events"] += 1
+
+            if name.startswith("StaticTableOperations.") and op == "newInputFile":
+                stripped = [strip_line(frame) for frame in frames if not frame.startswith(PLUMBING)]
+                via = [
+                    frame
+                    for frame in stripped
+                    if frame.startswith("SerializableTable.")
+                    and not frame.startswith(("SerializableTable.lazyTable", "SerializableTable.newTable"))
+                ]
+                engine = [frame for frame in stripped if not frame.startswith(TABLE_API)]
+                engine = [frame for frame in engine if not is_test_class(frame.split(".")[0])]
+                key = (via[0] if via else "-", engine[0] if engine else "(called from test code)")
+                reloads[key]["suites"].add(suite)
+                reloads[key]["tests"].add(test.split(".")[0])
+                reloads[key]["events"] += 1
+
+    def breaks(mode, name):
+        return str(causes[mode].get(name, 0)) if name in causes[mode] else ""
+
+    summary += [
+        "",
+        "## Call sites outside of catalog implementations (record mode)",
+        "",
+        "The first production frame that asked for the file, its location or the metadata log.",
+        "Needs: `bytes` reads the file, `stat` only opens a handle (length or existence), `string`",
+        "only uses the location, `log` uses the metadata log, `writes` writes a metadata file.",
+        "The last three columns are the new failures whose root-cause frame is this call site.",
+        "",
+        "| call site | needs | suites | test classes | fail | null | nullall |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    order = ["bytes", "stat", "writes", "log", "string", "deletes"]
+    site_rows = []
+    ranked_sites = sorted(sites.items(), key=lambda item: (-len(item[1]["suites"]), -len(item[1]["tests"]), item[0]))
+    for name, site in ranked_sites:
+        needs = ",".join(need for need in order if need in site["needs"])
+        suite_list = ",".join(sorted(site["suites"]))
+        summary.append(
+            f"| `{name}` | {needs} | {suite_list} | {len(site['tests'])} "
+            f"| {breaks('fail', name)} | {breaks('null', name)} | {breaks('nullall', name)} |"
+        )
+        site_rows.append("\t".join([name, needs, suite_list, str(len(site["tests"])), str(site["events"])]))
+
+    summary += [
+        "",
+        "## Who triggers a reload of a serialized table from the file",
+        "",
+        "| table method | first engine frame | suites | test classes | events |",
+        "|---|---|---|---|---|",
+    ]
+    reload_rows = []
+    ranked_reloads = sorted(reloads.items(), key=lambda item: (-len(item[1]["suites"]), -item[1]["events"]))
+    for (via, engine), data in ranked_reloads:
+        suite_list = ",".join(sorted(data["suites"]))
+        summary.append(f"| `{via}` | `{engine}` | {suite_list} | {len(data['tests'])} | {data['events']} |")
+        reload_rows.append("\t".join([via, engine, suite_list, str(len(data["tests"])), str(data["events"])]))
+
+    summary += ["", "## Accesses made directly by test code (record mode)", ""]
+    helpers = len({name for name, _ in test_sites})
+    summary.append(f"{sum(test_sites.values())} events from {helpers} test classes or helpers.")
+
+    for mode in BREAKING:
+        total = sum(causes[mode].values())
+        summary += ["", f"## New failures in {mode} mode by root-cause frame ({total} failures, top 50)", ""]
+        summary += ["| count | frame | suites | example |", "|---|---|---|---|"]
+        for cause, count in causes[mode].most_common(50):
+            example = cause_examples[(mode, cause)].replace("|", "/")
+            suite_list = ",".join(sorted(cause_suites[(mode, cause)]))
+            summary.append(f"| {count} | `{cause}` | {suite_list} | {example} |")
+
+        summary += ["", f"## New failures in {mode} mode by test class (top 40)", ""]
         summary += ["| count | suite | class |", "|---|---|---|"]
         for (suite, name), count in classes[mode].most_common(40):
             summary.append(f"| {count} | {suite} | {name} |")
 
-    site_rows = []
-    summary += ["", "## Accesses to metadata.json from outside a catalog implementation", ""]
-    summary.append("From the probe log of the record and fail modes: the first caller above the FileIO or parser.")
-    summary += ["", "| suite | mode | kind | op | caller | events | test classes |", "|---|---|---|---|---|---|---|"]
-    for suite in suites:
-        for mode in ("record", "fail"):
-            if (mode, suite) not in jobs:
-                continue
+    # ---- static cross-reference
+    static_rows = []
+    if repo:
+        found = static_sites.scan(repo)
+        hit_count = 0
+        summary += ["", "## Static call sites that no test reached", ""]
+        summary.append("Lines that use the metadata file, its location or the metadata log, and that never")
+        summary.append("appeared in a probe record of any suite and mode.")
+        summary += ["", "| file | line | kind | code |", "|---|---|---|---|"]
+        for path, number, simple, kind, text in found:
+            hit_suites = dynamic_lines.get((simple, number), set())
+            if kind == "static-ops":
+                # the constructor call is never on a stack: match the class of a later reload
+                hit_suites = hit_suites | reload_classes.get(simple, set())
 
-            sites, site_tests = jobs[(mode, suite)][1]
-            for key, count in sorted(sites.items(), key=lambda item: (item[0][0], -len(site_tests[item[0]]), -item[1])):
-                names = sorted(site_tests[key])
-                site_rows.append("\t".join([suite, mode, key[0], key[1], key[2], str(count), str(len(names)), ",".join(names)]))
-                if key[0] == "production" and mode == "record":
-                    summary.append(f"| {suite} | {mode} | {key[0]} | {key[1]} | `{key[2]}` | {count} | {len(names)} |")
+            version = next((prefix for prefix in VERSION_DIRS.values() if path.startswith(prefix)), None)
+            if version:
+                hit_suites = {suite for suite in hit_suites if VERSION_DIRS.get(suite) == version}
+
+            hit = bool(hit_suites)
+            hit_count += hit
+            row = [path, str(number), simple, kind, "hit" if hit else "not-hit", ",".join(sorted(hit_suites)), text]
+            static_rows.append("\t".join(row))
+            if not hit:
+                code = text.replace("|", "\\|")[:110]
+                summary.append(f"| {path.split('/src/main/')[0]} `{simple}` | {number} | {kind} | `{code}` |")
+
+        summary += ["", f"{hit_count} of {len(found)} static call sites were reached by at least one test."]
+
+    summary += [
+        "",
+        "## Audit: accesses exempt because a catalog frame was on the stack (record mode, top 60)",
+        "",
+        "| op | exempted by | first frame that asked | suites | count |",
+        "|---|---|---|---|---|",
+    ]
+    exemption_rows = []
+    ranked = sorted(exemptions.items(), key=lambda item: -item[1]["count"])
+    for index, ((op, exempted_by, inner), data) in enumerate(ranked):
+        suite_list = ",".join(sorted(data["suites"]))
+        exemption_rows.append("\t".join([op, exempted_by, inner, suite_list, str(data["count"])]))
+        if index < 60:
+            summary.append(f"| {op} | `{exempted_by}` | `{inner}` | {suite_list} | {data['count']} |")
 
     os.makedirs(out, exist_ok=True)
+
+    def dump(name, header, rows):
+        with open(os.path.join(out, name), "w", encoding="utf-8") as handle:
+            handle.write(header + "\n" + "\n".join(rows) + "\n")
+
     with open(os.path.join(out, "SUMMARY.md"), "w", encoding="utf-8") as handle:
         handle.write("\n".join(summary) + "\n")
 
-    with open(os.path.join(out, "failures.tsv"), "w", encoding="utf-8") as handle:
-        handle.write("mode\tsuite\tmodule\tclass\ttest\tnew\tcatalog\tprobe\tcause\tmessage\n")
-        handle.write("\n".join(failure_rows) + "\n")
-
-    with open(os.path.join(out, "callsites.tsv"), "w", encoding="utf-8") as handle:
-        handle.write("suite\tmode\tkind\top\tcaller\tevents\ttest_classes\tclasses\n")
-        handle.write("\n".join(site_rows) + "\n")
+    dump("failures.tsv", "mode\tsuite\tmodule\tclass\ttest\tnew\trest\tprobe\tcause\tmessage", failure_rows)
+    dump("callsites.tsv", "call_site\tneeds\tsuites\ttest_classes\tevents", site_rows)
+    dump("reload_callers.tsv", "table_method\tengine_frame\tsuites\ttest_classes\tevents", reload_rows)
+    dump("static_sites.tsv", "path\tline\tclass\tkind\thit\tsuites\ttext", static_rows)
+    dump("exemptions.tsv", "op\texempted_by\tinner_frame\tsuites\tcount", exemption_rows)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(*sys.argv[1:4])

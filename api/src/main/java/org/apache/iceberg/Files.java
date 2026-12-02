@@ -96,6 +96,10 @@ public class Files {
   }
 
   public static InputFile localInput(File file) {
+    if (org.apache.iceberg.util.MetadataJsonProbe.hide(file.getPath(), "newInputFile")) {
+      return org.apache.iceberg.util.MetadataJsonProbe.missingFile(file.getPath());
+    }
+
     return new LocalInputFile(file);
   }
 

@@ -447,8 +447,19 @@ class RESTTableOperations implements TableOperations {
     // LoadTableResponse is used to deserialize the response, but config is not allowed by the REST
     // spec so it can be
     // safely ignored. there is no requirement to update config on refresh or commit.
-    if (current == null
-        || !Objects.equals(current.metadataFileLocation(), response.metadataLocation())) {
+    boolean changed;
+    if (current == null) {
+      changed = true;
+    } else if (org.apache.iceberg.util.MetadataJsonProbe.nullLocation()) {
+      // without a metadata location, the content of the metadata is the only change token
+      changed =
+          !org.apache.iceberg.TableMetadataParser.toJson(current)
+              .equals(org.apache.iceberg.TableMetadataParser.toJson(response.tableMetadata()));
+    } else {
+      changed = !Objects.equals(current.metadataFileLocation(), response.metadataLocation());
+    }
+
+    if (changed) {
       this.current = checkUUID(current, response.tableMetadata());
       encryptionPropsFromMetadata(current);
     }

@@ -19,11 +19,13 @@
 
 # EXPERIMENT ONLY, not for upstream: finds code that depends on metadata.json in storage.
 #
-# Every suite runs in three modes (see MetadataJsonProbe):
-#   record  behavior is unchanged, every access from outside a catalog implementation is logged.
-#           Doubles as the baseline for unrelated failures.
-#   fail    the same accesses see the file as missing
-#   null    the REST client drops metadata-location from load/commit responses
+# Every suite runs in four modes (see MetadataJsonProbe). Code inside catalog implementations is
+# never affected.
+#   record   behavior is unchanged; every use of the file, its location or the metadata log is
+#            logged. Doubles as the baseline for unrelated failures.
+#   fail     metadata.json looks missing
+#   null     the REST client drops metadata-location from load and commit responses
+#   nullall  the metadata file location is null, for every catalog
 #
 # Nothing stops at the first failure: the matrix does not fail fast, Gradle runs with --continue,
 # and the results are collected even when tests fail or time out.
@@ -48,8 +50,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [record, fail, 'null']
-        suite: [core, spark, spark-extensions, flink]
+        mode: [record, fail, 'null', nullall]
+        suite:
+          - java
+          - spark-4.2
+          - spark-ext-4.2
+          - spark-3.5
+          - spark-ext-3.5
+          - flink-2.3
+          - flink-1.20
+          - kafka-connect
+          - delta
+        exclude:
+          # no REST client involved
+          - suite: delta
+            mode: 'null'
     env:
       SPARK_LOCAL_IP: localhost
       ICEBERG_MJ_PROBE: ${{ matrix.mode }}
@@ -72,22 +87,47 @@ jobs:
         env:
           SUITE: ${{ matrix.suite }}
         run: |
+          none="-DsparkVersions= -DflinkVersions= -DkafkaVersions="
           case "$SUITE" in
-            core)
-              versions="-DsparkVersions= -DflinkVersions= -DkafkaVersions="
-              tasks=":iceberg-core:test :iceberg-open-api:test"
+            java)
+              # every module that is not tied to an engine version
+              versions="$none"
+              tasks="test"
               ;;
-            spark)
+            spark-4.2)
               versions="-DsparkVersions=4.2 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
               tasks=":iceberg-spark:iceberg-spark-4.2_2.13:test"
               ;;
-            spark-extensions)
+            spark-ext-4.2)
               versions="-DsparkVersions=4.2 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
               tasks=":iceberg-spark:iceberg-spark-extensions-4.2_2.13:test"
               ;;
-            flink)
+            spark-3.5)
+              versions="-DsparkVersions=3.5 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
+              tasks=":iceberg-spark:iceberg-spark-3.5_2.13:test"
+              ;;
+            spark-ext-3.5)
+              versions="-DsparkVersions=3.5 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
+              tasks=":iceberg-spark:iceberg-spark-extensions-3.5_2.13:test"
+              ;;
+            flink-2.3)
               versions="-DsparkVersions= -DflinkVersions=2.3 -DkafkaVersions="
               tasks=":iceberg-flink:iceberg-flink-2.3:test"
+              ;;
+            flink-1.20)
+              versions="-DsparkVersions= -DflinkVersions=1.20 -DkafkaVersions="
+              tasks=":iceberg-flink:iceberg-flink-1.20:test"
+              ;;
+            kafka-connect)
+              versions="-DsparkVersions= -DflinkVersions= -DkafkaVersions=3"
+              tasks=":iceberg-kafka-connect:iceberg-kafka-connect-events:test"
+              tasks="$tasks :iceberg-kafka-connect:iceberg-kafka-connect-transforms:test"
+              tasks="$tasks :iceberg-kafka-connect:iceberg-kafka-connect:test"
+              tasks="$tasks :iceberg-kafka-connect:iceberg-kafka-connect-runtime:integrationTest"
+              ;;
+            delta)
+              versions="-DsparkVersions=3.5 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
+              tasks=":iceberg-delta-lake:test :iceberg-delta-lake:integrationTest"
               ;;
           esac
           ./gradlew $versions $tasks --continue -Pquick=true -DtestParallelism=auto
@@ -95,9 +135,9 @@ jobs:
         if: always()
         run: |
           mkdir -p mj-probe-out/probe mj-probe-out/xml
-          find . -path ./mj-probe-out -prune -o -path '*/build/test-results/test/*.xml' -print \
+          find . -path ./mj-probe-out -prune -o -path '*/build/test-results/*/*.xml' -print \
             | while read -r f; do
-                module=$(echo "$f" | sed -e 's#^\./##' -e 's#/build/test-results/test/.*##' -e 's#/#_#g')
+                module=$(echo "$f" | sed -e 's#^\./##' -e 's#/build/test-results/.*##' -e 's#/#_#g')
                 mkdir -p "mj-probe-out/xml/$module" && cp "$f" "mj-probe-out/xml/$module/"
               done
           echo "xml files: $(find mj-probe-out/xml -name '*.xml' | wc -l), probe files: $(find mj-probe-out/probe -type f | wc -l)"
@@ -125,7 +165,7 @@ jobs:
       - name: Summarize
         run: |
           mkdir -p report
-          python3 mj-probe/ci_summarize.py artifacts report
+          python3 mj-probe/ci_summarize.py artifacts report .
           cat report/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
       - name: Publish to the mj-probe-results branch
         env:
