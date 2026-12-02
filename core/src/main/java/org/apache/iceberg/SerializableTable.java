@@ -18,10 +18,19 @@
  */
 package org.apache.iceberg;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.Serializable;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
@@ -66,6 +75,10 @@ public class SerializableTable implements Table, HasTableOperations, Serializabl
   private final UUID uuid;
   private final int formatVersion;
   private final Try<LocationProvider> locationProviderTry;
+  private final byte[] metadataAsCompressedJson;
+
+  private static final Map<TableMetadata, byte[]> COMPRESSED_METADATA =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private transient volatile Table lazyTable = null;
   private transient volatile Schema lazySchema = null;
@@ -95,6 +108,7 @@ public class SerializableTable implements Table, HasTableOperations, Serializabl
     this.refs = SerializableMap.copyOf(table.refs());
     this.uuid = table.uuid();
     this.formatVersion = formatVersion(table);
+    this.metadataAsCompressedJson = compressedMetadata(table);
   }
 
   /**
@@ -120,27 +134,69 @@ public class SerializableTable implements Table, HasTableOperations, Serializabl
   }
 
   private String metadataFileLocation(Table table) {
+    TableMetadata metadata = currentMetadata(table);
+    return metadata != null ? metadata.metadataFileLocation() : null;
+  }
+
+  private static TableMetadata currentMetadata(Table table) {
     if (table instanceof HasTableOperations) {
-      TableOperations ops = ((HasTableOperations) table).operations();
-      return ops.current().metadataFileLocation();
+      return ((HasTableOperations) table).operations().current();
     } else if (table instanceof BaseMetadataTable) {
-      return ((BaseMetadataTable) table).table().operations().current().metadataFileLocation();
+      return ((BaseMetadataTable) table).table().operations().current();
     } else {
       return null;
     }
+  }
+
+  private static byte[] compressedMetadata(Table table) {
+    TableMetadata metadata = currentMetadata(table);
+    if (metadata == null) {
+      return null;
+    }
+
+    // copies of the same table state share one serialized form
+    return COMPRESSED_METADATA.computeIfAbsent(metadata, SerializableTable::compress);
+  }
+
+  private static byte[] compress(TableMetadata metadata) {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (GZIPOutputStream out = new GZIPOutputStream(bytes)) {
+      out.write(TableMetadataParser.toJson(metadata).getBytes(StandardCharsets.UTF_8));
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to serialize table metadata", e);
+    }
+
+    return bytes.toByteArray();
+  }
+
+  private TableMetadata metadata() {
+    try (GZIPInputStream in =
+        new GZIPInputStream(new ByteArrayInputStream(metadataAsCompressedJson))) {
+      String json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+      return TableMetadataParser.fromJson(metadataFileLocation, json);
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to deserialize table metadata", e);
+    }
+  }
+
+  int metadataSizeInBytes() {
+    return metadataAsCompressedJson != null ? metadataAsCompressedJson.length : 0;
   }
 
   private Table lazyTable() {
     if (lazyTable == null) {
       synchronized (this) {
         if (lazyTable == null) {
-          if (metadataFileLocation == null) {
+          TableOperations ops;
+          if (metadataAsCompressedJson != null) {
+            ops = new StaticTableOperations(metadata(), io, locationProvider());
+          } else if (metadataFileLocation != null) {
+            ops = new StaticTableOperations(metadataFileLocation, io, locationProvider());
+          } else {
             throw new UnsupportedOperationException(
                 "Cannot load metadata: metadata file location is null");
           }
 
-          TableOperations ops =
-              new StaticTableOperations(metadataFileLocation, io, locationProvider());
           this.lazyTable = newTable(ops, name);
         }
       }
