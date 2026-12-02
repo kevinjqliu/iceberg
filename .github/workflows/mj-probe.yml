@@ -34,6 +34,8 @@ on:
   push:
     branches:
       - 'mj-probe'
+      - 'mj-probe-*'
+      - '!mj-probe*-results'
   workflow_dispatch:
 
 permissions:
@@ -50,21 +52,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [record, fail, 'null', nullall]
+        # this branch only re-checks the suites that the candidate changes affect
+        mode: [record, fail, nullall]
         suite:
           - java
           - spark-4.2
           - spark-ext-4.2
           - spark-3.5
-          - spark-ext-3.5
           - flink-2.3
           - flink-1.20
-          - kafka-connect
-          - delta
-        exclude:
-          # no REST client involved
-          - suite: delta
-            mode: 'null'
     env:
       SPARK_LOCAL_IP: localhost
       ICEBERG_MJ_PROBE: ${{ matrix.mode }}
@@ -167,7 +163,7 @@ jobs:
           mkdir -p report
           python3 mj-probe/ci_summarize.py artifacts report .
           cat report/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Publish to the mj-probe-results branch
+      - name: Publish to the results branch of this branch
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -181,9 +177,9 @@ jobs:
             fi
           done
           cd report
-          git init -q -b mj-probe-results
+          git init -q -b "${GITHUB_REF_NAME}-results"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -q -m "metadata.json probe results for ${GITHUB_SHA} (${RUN_URL})"
-          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" mj-probe-results
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_REF_NAME}-results"
