@@ -1,0 +1,5 @@
+table_method	engine_frame	suites	test_classes	events
+-	RewriteTablePathSparkAction.lambda$rewriteVersionFiles$5	spark-3.5,spark-4.2,spark-ext-4.2	3	1088
+-	RewriteTablePathSparkAction.rebuildMetadata	spark-3.5,spark-4.2,spark-ext-4.2	2	234
+-	MetadataTableUtils.createMetadataTableInstance	spark-3.5,spark-4.2,spark-ext-4.2	2	186
+-	(called from test code)	spark-3.5,spark-4.2	1	4
