@@ -1,0 +1,6 @@
+> Task :iceberg-core:spotlessJava
+> Task :iceberg-core:spotlessJavaCheck
+> Task :iceberg-core:spotlessCheck
+> Task :iceberg-core:checkstyleMain
+> Task :iceberg-core:checkstyleTest
+BUILD SUCCESSFUL in 7m 29s
