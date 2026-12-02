@@ -1,0 +1,105 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Fork-only helper, never part of a pull request: runs formatting, checkstyle and the tests of the
+# module a candidate change touches, and publishes the outcome to a results branch.
+name: "pr check"
+on:
+  push:
+    branches:
+      - 'ci/**'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    env:
+      SPARK_LOCAL_IP: localhost
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - run: echo -e "$(ip addr show eth0 | grep "inet\b" | awk '{print $2}' | cut -d/ -f1)\t$(hostname -f) $(hostname -s)" | sudo tee -a /etc/hosts
+      - name: Format, checkstyle and tests
+        timeout-minutes: 130
+        run: |
+          case "$GITHUB_REF_NAME" in
+            ci/core-*)
+              versions="-DsparkVersions= -DflinkVersions= -DkafkaVersions="
+              project=":iceberg-core"
+              ;;
+            ci/flink-*)
+              versions="-DsparkVersions= -DflinkVersions=2.3 -DkafkaVersions="
+              project=":iceberg-flink:iceberg-flink-2.3"
+              ;;
+          esac
+          set -o pipefail
+          ./gradlew $versions $project:spotlessCheck $project:checkstyleMain $project:checkstyleTest \
+            $project:test --continue -DtestParallelism=auto 2>&1 | tee gradle.log
+      - name: Publish the outcome
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p out
+          grep -E "^> Task .* FAILED|^BUILD|tests completed|What went wrong|spotless|checkstyle" gradle.log \
+            | grep -v "UP-TO-DATE" | head -200 > out/outcome.txt || true
+          tail -n 200 gradle.log > out/gradle-tail.txt || true
+          python3 - > out/tests.txt <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = failed = skipped = 0
+          lines = []
+          for path in glob.glob('**/build/test-results/test/*.xml', recursive=True):
+              root = ET.parse(path).getroot()
+              for case in root.iter('testcase'):
+                  total += 1
+                  failure = case.find('failure')
+                  if failure is None:
+                      failure = case.find('error')
+                  if failure is not None:
+                      failed += 1
+                      message = (failure.get('message') or '').replace('\n', ' ')[:300]
+                      lines.append(f"{case.get('classname')}.{case.get('name')} :: {message}")
+                  elif case.find('skipped') is not None:
+                      skipped += 1
+          print(f"tests={total} failed={failed} skipped={skipped}")
+          print('\n'.join(lines))
+          PY
+          cat out/tests.txt | head -5
+          branch="$(echo "$GITHUB_REF_NAME" | tr '/' '-')-results"
+          cd out
+          git init -q -b "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "pr check outcome for ${GITHUB_SHA} (${RUN_URL})"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$branch"
