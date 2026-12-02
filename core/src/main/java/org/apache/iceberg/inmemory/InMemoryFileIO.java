@@ -80,6 +80,10 @@ public class InMemoryFileIO implements FileIO, SupportsPrefixOperations {
 
   @Override
   public InputFile newInputFile(String location) {
+    if (org.apache.iceberg.util.MetadataJsonProbe.hide(location, "newInputFile")) {
+      return org.apache.iceberg.util.MetadataJsonProbe.missingFile(location);
+    }
+
     Preconditions.checkState(!closed, "Cannot call newInputFile after calling close()");
     return new InMemoryInputFile(location, this);
   }
@@ -92,6 +96,9 @@ public class InMemoryFileIO implements FileIO, SupportsPrefixOperations {
 
   @Override
   public void deleteFile(String location) {
+    // record only: deletes run on pool threads, so the caller cannot be classified
+    org.apache.iceberg.util.MetadataJsonProbe.hide(location, "delete");
+
     Preconditions.checkState(!closed, "Cannot call deleteFile after calling close()");
     if (null == IN_MEMORY_FILES.remove(location)) {
       throw new NotFoundException("No in-memory file found for location: %s", location);

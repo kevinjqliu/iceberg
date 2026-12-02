@@ -1,0 +1,149 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# EXPERIMENT ONLY, not for upstream: finds code that depends on metadata.json in storage.
+#
+# Every suite runs in three modes (see MetadataJsonProbe):
+#   record  behavior is unchanged, every access from outside a catalog implementation is logged.
+#           Doubles as the baseline for unrelated failures.
+#   fail    the same accesses see the file as missing
+#   null    the REST client drops metadata-location from load/commit responses
+#
+# Nothing stops at the first failure: the matrix does not fail fast, Gradle runs with --continue,
+# and the results are collected even when tests fail or time out.
+name: "metadata.json probe"
+on:
+  push:
+    branches:
+      - 'mj-probe'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [record, fail, 'null']
+        suite: [core, spark, spark-extensions, flink]
+    env:
+      SPARK_LOCAL_IP: localhost
+      ICEBERG_MJ_PROBE: ${{ matrix.mode }}
+      ICEBERG_MJ_PROBE_DIR: ${{ github.workspace }}/mj-probe-out/probe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - run: echo -e "$(ip addr show eth0 | grep "inet\b" | awk '{print $2}' | cut -d/ -f1)\t$(hostname -f) $(hostname -s)" | sudo tee -a /etc/hosts
+      - name: Run tests
+        # the step has its own timeout so that the collection steps below still run
+        timeout-minutes: 210
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            core)
+              versions="-DsparkVersions= -DflinkVersions= -DkafkaVersions="
+              tasks=":iceberg-core:test :iceberg-open-api:test"
+              ;;
+            spark)
+              versions="-DsparkVersions=4.2 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
+              tasks=":iceberg-spark:iceberg-spark-4.2_2.13:test"
+              ;;
+            spark-extensions)
+              versions="-DsparkVersions=4.2 -DscalaVersion=2.13 -DflinkVersions= -DkafkaVersions="
+              tasks=":iceberg-spark:iceberg-spark-extensions-4.2_2.13:test"
+              ;;
+            flink)
+              versions="-DsparkVersions= -DflinkVersions=2.3 -DkafkaVersions="
+              tasks=":iceberg-flink:iceberg-flink-2.3:test"
+              ;;
+          esac
+          ./gradlew $versions $tasks --continue -Pquick=true -DtestParallelism=auto
+      - name: Collect results
+        if: always()
+        run: |
+          mkdir -p mj-probe-out/probe mj-probe-out/xml
+          find . -path ./mj-probe-out -prune -o -path '*/build/test-results/test/*.xml' -print \
+            | while read -r f; do
+                module=$(echo "$f" | sed -e 's#^\./##' -e 's#/build/test-results/test/.*##' -e 's#/#_#g')
+                mkdir -p "mj-probe-out/xml/$module" && cp "$f" "mj-probe-out/xml/$module/"
+              done
+          echo "xml files: $(find mj-probe-out/xml -name '*.xml' | wc -l), probe files: $(find mj-probe-out/probe -type f | wc -l)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mj-${{ matrix.mode }}-${{ matrix.suite }}
+          retention-days: 14
+          path: mj-probe-out
+
+  report:
+    needs: tests
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the results of every job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir artifacts --pattern 'mj-*'
+      - name: Summarize
+        run: |
+          mkdir -p report
+          python3 mj-probe/ci_summarize.py artifacts report
+          cat report/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish to the mj-probe-results branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # the raw probe logs are small; the JUnit XML stays in the run's artifacts
+          mkdir -p report/probe
+          for d in artifacts/mj-*; do
+            name=$(basename "$d")
+            if ls "$d"/probe/*.tsv >/dev/null 2>&1; then
+              cat "$d"/probe/*.tsv | gzip -9 > "report/probe/$name.tsv.gz"
+            fi
+          done
+          cd report
+          git init -q -b mj-probe-results
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "metadata.json probe results for ${GITHUB_SHA} (${RUN_URL})"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" mj-probe-results

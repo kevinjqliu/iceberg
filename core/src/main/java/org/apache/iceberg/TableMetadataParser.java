@@ -297,6 +297,11 @@ public class TableMetadataParser {
   }
 
   public static TableMetadata read(InputFile file) {
+    if (org.apache.iceberg.util.MetadataJsonProbe.hide(file.location(), "read")) {
+      throw new org.apache.iceberg.exceptions.NotFoundException(
+          "[mj-probe] File does not exist: %s", file.location());
+    }
+
     Codec codec = Codec.fromFileName(file.location());
     try (InputStream is =
         codec == Codec.GZIP ? new GZIPInputStream(file.newStream()) : file.newStream()) {

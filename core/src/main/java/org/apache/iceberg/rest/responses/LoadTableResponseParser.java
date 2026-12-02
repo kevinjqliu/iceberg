@@ -101,6 +101,10 @@ public class LoadTableResponseParser {
 
     TableMetadata metadata = TableMetadataParser.fromJson(JsonUtil.get(METADATA, json));
 
+    if (org.apache.iceberg.util.MetadataJsonProbe.nullLocation()) {
+      metadataLocation = null;
+    }
+
     if (null != metadataLocation) {
       metadata = TableMetadata.buildFrom(metadata).withMetadataLocation(metadataLocation).build();
     }

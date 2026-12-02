@@ -80,11 +80,19 @@ public class HadoopFileIO implements HadoopConfigurable, DelegateFileIO {
 
   @Override
   public InputFile newInputFile(String path) {
+    if (org.apache.iceberg.util.MetadataJsonProbe.hide(path, "newInputFile")) {
+      return org.apache.iceberg.util.MetadataJsonProbe.missingFile(path);
+    }
+
     return HadoopInputFile.fromLocation(path, getConf());
   }
 
   @Override
   public InputFile newInputFile(String path, long length) {
+    if (org.apache.iceberg.util.MetadataJsonProbe.hide(path, "newInputFile")) {
+      return org.apache.iceberg.util.MetadataJsonProbe.missingFile(path);
+    }
+
     return HadoopInputFile.fromLocation(path, length, getConf());
   }
 
@@ -95,6 +103,9 @@ public class HadoopFileIO implements HadoopConfigurable, DelegateFileIO {
 
   @Override
   public void deleteFile(String path) {
+    // record only: deletes run on pool threads, so the caller cannot be classified
+    org.apache.iceberg.util.MetadataJsonProbe.hide(path, "delete");
+
     Path toDelete = new Path(path);
     FileSystem fs = Util.getFs(toDelete, getConf());
     try {
